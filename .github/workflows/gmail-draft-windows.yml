@@ -6,6 +6,10 @@ on:
   pull_request:
     paths: [gmail-draft, tests/test-gmail-draft.py, .github/workflows/gmail-draft-windows.yml]
 
+# The jobs only read the checkout; the repo is public, so keep the token minimal.
+permissions:
+  contents: read
+
 jobs:
   windows:
     runs-on: windows-latest
