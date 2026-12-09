@@ -344,11 +344,18 @@ def default_signature(token):
     return ""
 
 
+def cid_refs(html):
+    """File names the HTML shows by cid:, ignoring comments (never displayed)
+    and decoding character references such as &#46;."""
+    visible = re.sub(r"(?s)<!--.*?-->", "", html)
+    return {htmllib.unescape(ref) for ref in CID_REF.findall(visible)}
+
+
 def inline_images(paths, html):
     """Read the --inline images and check them against the HTML before anything
     is sent: an image the HTML never shows would arrive as a stray attachment,
     and a cid: the HTML shows with no image behind it arrives as a broken one."""
-    referenced = set(CID_REF.findall(html)) if html is not None else set()
+    referenced = cid_refs(html) if html is not None else set()
     if paths and html is None:
         die('--inline needs --html-file: the HTML shows each image with <img src="cid:NAME">')
     images = {}

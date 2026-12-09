@@ -76,6 +76,15 @@ class InlineImages(unittest.TestCase):
         types = [p.get_content_type() for p in parsed.walk()]
         self.assertEqual(types, ["multipart/alternative", "text/plain", "text/html"])
 
+    def test_a_commented_out_cid_is_not_a_reference(self):
+        parsed = self.build('<p>Hi</p><!-- <img src="cid:old.png"> -->')
+        self.assertEqual([p.get_content_type() for p in parsed.walk()],
+                         ["multipart/alternative", "text/plain", "text/html"])
+
+    def test_an_entity_encoded_cid_matches_its_file(self):
+        parsed = self.build('<img src="cid:chart&#46;png">', [self.write("chart.png", PNG)])
+        self.assertEqual([p["Content-ID"] for p in parsed.walk() if p["Content-ID"]], ["<chart.png>"])
+
     def test_refuses_inline_without_html(self):
         self.assertIn("needs --html-file", self.refused(inline=[self.write("chart.png", PNG)]))
 
