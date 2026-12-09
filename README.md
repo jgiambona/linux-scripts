@@ -72,6 +72,8 @@ gmail-draft auth
 
 gmail-draft create --to a@example.com --subject "Hi" --body-file body.txt
 gmail-draft create --reply-to MESSAGE_ID --reply-all --body-file body.txt --attach report.docx
+gmail-draft create --to a@example.com --subject "Chart" --body-file body.txt \
+  --html-file body.html --inline chart.png               # body.html has <img src="cid:chart.png">
 gmail-draft update DRAFT_ID --body-file revised.txt     # keeps recipients and thread
 gmail-draft list --query "to:a@example.com"
 gmail-draft delete DRAFT_ID
@@ -112,6 +114,15 @@ Body and HTML files are read as UTF-8. To update, repeat the
 `Invoke-WebRequest` line. To remove the stored sign-in, delete the three
 `gmail-draft:` entries in Control Panel → Credential Manager → Windows
 Credentials, and remove the app at myaccount.google.com/permissions.
+
+`--inline IMAGE` (repeatable, needs `--html-file`) shows an image inside the
+HTML body rather than as an attachment: the HTML refers to it as
+`<img src="cid:FILENAME">`, using the file's name. The script refuses an
+image the HTML never shows, a `cid:` with no image behind it, and a file name
+needing URL encoding (letters, digits, `.`, `_` and `-` only), and checks that
+the stored draft kept every inline image. Gmail drops images embedded as
+`data:` URIs, so this is the way to put a chart in a message. The plain-text
+part carries no images.
 
 A draft can be named by its id (`r-123...`) or by the message id at the end
 of a Gmail `#drafts?compose=` URL. `fetch` skips inline images such as

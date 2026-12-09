@@ -13,6 +13,7 @@ check.
   gmail-draft create --to a@b.com --subject "Hi" --body-file body.txt [--html-file body.html]
   gmail-draft create --reply-to <message id> [--reply-all] --body-file body.txt
   gmail-draft create --reply-to <id> --body-file body.txt --attach file.docx [--attach more.pdf]
+  gmail-draft create ... --html-file body.html --inline chart.png      # body.html has <img src="cid:chart.png">
   echo "text" | gmail-draft create --to a@b.com --subject "Hi"
   gmail-draft send --to a@b.com --subject "Hi" --body-file body.txt   # only when asked to send
   gmail-draft update <draft> --body-file body.txt [--attach ...]       # revise a draft in place
@@ -68,6 +69,10 @@ REDIRECT_MARKER = "google.com/url?q="
 # Keychain values go through `security -i` on stdin (never argv), so restrict
 # them to characters that need no quoting there.
 SAFE_SECRET = re.compile(r"^[A-Za-z0-9._/~+=-]+$")
+# An inline image's file name is its Content-ID, written as cid:NAME in the
+# HTML, so keep it to characters that need no URL encoding there.
+SAFE_CID = re.compile(r"^[A-Za-z0-9._-]+$")
+CID_REF = re.compile(r"""(?i)(?<![\w-])cid:([^"'\s)>]+)""")
 
 
 def die(msg):
@@ -339,6 +344,36 @@ def default_signature(token):
     return ""
 
 
+def inline_images(paths, html):
+    """Read the --inline images and check them against the HTML before anything
+    is sent: an image the HTML never shows would arrive as a stray attachment,
+    and a cid: the HTML shows with no image behind it arrives as a broken one."""
+    referenced = set(CID_REF.findall(html)) if html is not None else set()
+    if paths and html is None:
+        die('--inline needs --html-file: the HTML shows each image with <img src="cid:NAME">')
+    images = {}
+    for path in paths:
+        name = os.path.basename(path)
+        if not SAFE_CID.match(name):
+            die(f"inline image name {name!r} may contain only letters, digits, '.', '_' and '-'; rename the file")
+        if name in images:
+            die(f"two --inline files are named {name}; rename one")
+        ctype, encoding = mimetypes.guess_type(path)
+        if not ctype or not ctype.startswith("image/") or encoding is not None:
+            die(f"--inline {path} is not an image; use --attach for other files")
+        if name not in referenced:
+            die(f'{name} is not shown in the HTML; add <img src="cid:{name}"> or use --attach instead')
+        try:
+            with open(path, "rb") as f:
+                images[name] = (ctype, f.read())
+        except OSError as e:
+            die(f"cannot read inline image {path}: {e}")
+    missing = sorted(referenced - set(images))
+    if missing:
+        die(f"the HTML shows cid:{missing[0]} but no --inline file is named {missing[0]}")
+    return images
+
+
 def build_message(args, token, defaults=None):
     body = open(args.body_file, encoding="utf-8").read() if args.body_file else sys.stdin.read()
     if getattr(args, "reply_to", None):
@@ -363,6 +398,7 @@ def build_message(args, token, defaults=None):
     msg["Subject"] = subject
 
     html_body = open(args.html_file, encoding="utf-8").read() if args.html_file else None
+    images = inline_images(getattr(args, "inline", None) or [], html_body)
     signature = "" if args.no_signature or token is None else default_signature(token)
     if signature:
         # Gmail only adds the signature in its own compose window, so add it here.
@@ -376,6 +412,14 @@ def build_message(args, token, defaults=None):
     msg.set_content(body)
     if html_body is not None:
         msg.add_alternative(html_body, subtype="html")
+    if images:
+        # Makes the HTML part multipart/related, so clients show each image in
+        # place instead of listing it as an attachment.
+        html_part = msg.get_body(preferencelist=("html",))
+        for name, (ctype, data) in images.items():
+            maintype, subtype = ctype.split("/", 1)
+            html_part.add_related(data, maintype=maintype, subtype=subtype, cid=f"<{name}>",
+                                  filename=name, disposition="inline")
 
     for path in args.attach or []:
         ctype, encoding = mimetypes.guess_type(path)
@@ -404,15 +448,29 @@ def text_parts(raw):
                      if p.get_content_maintype() == "text" and not p.is_attachment())
 
 
-def stored_text(token, draft_id):
+def content_ids(raw):
+    """Content-IDs of every part, without the angle brackets."""
+    parsed = BytesParser(policy=policy.default).parsebytes(raw)
+    return {p["Content-ID"].strip().strip("<>") for p in parsed.walk() if p["Content-ID"]}
+
+
+def stored_raw(token, draft_id):
     stored = api("GET", f"/drafts/{draft_id}?format=raw", token)
-    return text_parts(base64.urlsafe_b64decode(stored["message"]["raw"]))
+    return base64.urlsafe_b64decode(stored["message"]["raw"])
+
+
+def stored_text(token, draft_id):
+    return text_parts(stored_raw(token, draft_id))
 
 
 def verify_stored(token, draft_id, raw_bytes):
-    """Prove the stored copy kept its links, rather than trusting the write path."""
-    if REDIRECT_MARKER in stored_text(token, draft_id) and REDIRECT_MARKER not in text_parts(raw_bytes):
+    """Prove the stored copy kept its links and inline images, rather than trusting the write path."""
+    stored = stored_raw(token, draft_id)
+    if REDIRECT_MARKER in text_parts(stored) and REDIRECT_MARKER not in text_parts(raw_bytes):
         die(f"draft {draft_id} was stored with google.com/url redirects; not sent, left as a draft")
+    lost = sorted(content_ids(raw_bytes) - content_ids(stored))
+    if lost:
+        die(f"draft {draft_id} was stored without inline image(s) {', '.join(lost)}; not sent, left as a draft")
 
 
 def payload_for(msg, thread_id):
@@ -575,6 +633,8 @@ def add_compose_args(p, draft_ref=False):
     p.add_argument("--body-file", help="plain-text body; reads stdin if omitted")
     p.add_argument("--html-file", help="optional HTML alternative")
     p.add_argument("--attach", action="append", help="file to attach; repeat for several")
+    p.add_argument("--inline", action="append",
+                   help='image shown in the HTML body as <img src="cid:FILENAME">; needs --html-file; repeat for several')
     p.add_argument("--no-signature", action="store_true", help="do not append the Gmail signature")
     if not draft_ref:
         p.add_argument("--reply-to", help="Gmail message id to reply to; threads the message")
