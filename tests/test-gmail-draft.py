@@ -137,17 +137,33 @@ class InlineImages(MessageTest):
     def test_refuses_an_image_the_html_never_shows(self):
         self.assertIn("chart.png is not shown in the HTML", self.refused("<p>no image</p>", [self.image()]))
 
-    def test_refuses_types_mail_clients_do_not_show(self):
-        for name in ("notes.txt", "chart.svg"):
+    def test_accepts_each_type_mail_clients_show_whatever_the_extension(self):
+        for name, data, ctype in (("photo.jpg", b"\xff\xd8\xff\xe0JFIF", "image/jpeg"),
+                                  ("anim.gif", b"GIF89a\x01\x00", "image/gif"),
+                                  ("pic.webp", b"RIFF\x1a\x00\x00\x00WEBPVP8 ", "image/webp"),
+                                  ("chart.PNG", PNG, "image/png"),
+                                  ("chart.bin", PNG, "image/png")):
             with self.subTest(name=name):
-                msg = self.refused(f'<img src="cid:{name}">', [self.write(name, "<svg/>")])
-                self.assertIn("must be a PNG, JPEG, GIF or WebP", msg)
+                parsed = self.parsed(f'<img src="cid:{name}">', [self.image(name, data)])
+                self.assertEqual(types_of(parsed)[-1], ctype)
 
-    def test_refuses_an_empty_or_fake_image(self):
-        for data in (b"", b"not a png"):
-            with self.subTest(data=data):
-                msg = self.refused('<img src="cid:chart.png">', [self.image(data=data)])
-                self.assertIn("is empty or is not really a PNG", msg)
+    def test_refuses_types_mail_clients_do_not_show(self):
+        for name, data in (("chart.svg", b"<svg/>"), ("notes.txt", b"hello"), ("chart.png", b""),
+                           ("fake.png", b"not a png"), ("sound.webp", b"RIFF\x1a\x00\x00\x00WAVEfmt ")):
+            with self.subTest(name=name):
+                msg = self.refused(f'<img src="cid:{name}">', [self.image(name, data)])
+                self.assertIn("is not a PNG, JPEG, GIF or WebP image", msg)
+
+    def test_a_reference_ending_a_sentence_matches_its_file(self):
+        parsed = self.parsed('<p>See cid:chart.png.</p><img src="cid:chart.png">', [self.image()])
+        self.assertEqual(ids_of(parsed), ["<chart.png>"])
+
+    def test_a_plain_text_message_has_one_part(self):
+        self.assertEqual(types_of(self.parsed()), ["text/plain"])
+
+    def test_refuses_an_unreadable_image(self):
+        missing = os.path.join(self.dir, "chart.png")
+        self.assertIn("cannot read inline image", self.refused('<img src="cid:chart.png">', [missing]))
 
     def test_refuses_a_name_that_needs_url_encoding(self):
         self.assertIn("may contain only", self.refused('<img src="cid:my chart.png">', [self.image("my chart.png")]))
@@ -181,10 +197,81 @@ class VerifyStored(MessageTest):
         self.stub_store(sent.replace(b"Content-Disposition: inline", b"Content-Disposition: attachment"))
         self.assertIn("without inline image(s) chart.png", self.refuses(gd.verify_stored, "token", "r1", sent))
 
+    def test_refuses_when_the_stored_copy_moved_an_image_out_of_related(self):
+        sent = self.raw('<img src="cid:chart.png">', [self.image()])
+        self.stub_store(sent.replace(b"multipart/related", b"multipart/mixed"))
+        self.assertIn("without inline image(s) chart.png", self.refuses(gd.verify_stored, "token", "r1", sent))
+
     def test_refuses_when_the_stored_copy_rewrote_a_link(self):
         sent = self.raw('<p><a href="https://example.com/">x</a></p>')
         self.stub_store(sent.replace(b"https://example.com/", b"https://www.google.com/url?q=https://example.com/"))
         self.assertIn("redirects", self.refuses(gd.verify_stored, "token", "r1", sent))
+
+
+class FakeGmail:
+    """Stands in for the Gmail API: stores one draft and records every call."""
+
+    def __init__(self, stored=None):
+        self.stored, self.calls = stored, []
+
+    def __call__(self, method, path, token, body=None):
+        self.calls.append((method, path))
+        if (method, path) == ("POST", "/drafts"):
+            if self.stored is None:
+                self.stored = base64.urlsafe_b64decode(body["message"]["raw"])
+            return {"id": "r1", "message": {"id": "m1"}}
+        if (method, path) == ("GET", "/drafts/r1?format=metadata"):
+            return {"id": "r1", "message": {"labelIds": ["DRAFT"], "payload": {"headers": []}}}
+        if (method, path) == ("GET", "/drafts/r1?format=raw"):
+            return {"message": {"raw": base64.urlsafe_b64encode(self.stored).decode()}}
+        if (method, path) == ("POST", "/drafts/send"):
+            return {"id": "m2", "threadId": "t1"}
+        raise AssertionError(f"unexpected API call {method} {path}")
+
+    def sent(self):
+        return ("POST", "/drafts/send") in self.calls
+
+
+class SendFlows(MessageTest):
+    def gmail(self, stored=None):
+        fake = FakeGmail(stored)
+        for name, value in (("api", fake), ("access_token", lambda: "token")):
+            patcher = mock.patch.object(gd, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        return fake
+
+    def send_args(self, *a, **kw):
+        args = self.args(*a, **kw)
+        args.dry_run, args.reply_all = False, False
+        return args
+
+    def test_create_and_send_sends_a_draft_that_kept_its_image(self):
+        fake = self.gmail()
+        with contextlib.redirect_stdout(io.StringIO()):
+            gd.cmd_create(self.send_args('<img src="cid:chart.png">', [self.image()]), send=True)
+        self.assertTrue(fake.sent())
+
+    def test_create_and_send_never_sends_a_draft_that_lost_its_image(self):
+        fake = self.gmail(stored=self.raw("<p>no image</p>"))
+        msg = self.refuses(gd.cmd_create, self.send_args('<img src="cid:chart.png">', [self.image()]), send=True)
+        self.assertIn("without inline image(s) chart.png", msg)
+        self.assertFalse(fake.sent())
+
+    def test_send_draft_sends_a_clean_draft(self):
+        fake = self.gmail(stored=self.raw('<p><a href="https://example.com/">x</a></p>'))
+        with contextlib.redirect_stdout(io.StringIO()):
+            gd.cmd_send_draft(argparse.Namespace(draft="r1", allow_redirects=False))
+        self.assertTrue(fake.sent())
+
+    def test_send_draft_refuses_a_rewritten_link_unless_allowed(self):
+        rewritten = self.raw('<p><a href="https://www.google.com/url?q=https://example.com/">x</a></p>')
+        fake = self.gmail(stored=rewritten)
+        self.assertIn("redirects", self.refuses(gd.cmd_send_draft, argparse.Namespace(draft="r1", allow_redirects=False)))
+        self.assertFalse(fake.sent())
+        with contextlib.redirect_stdout(io.StringIO()):
+            gd.cmd_send_draft(argparse.Namespace(draft="r1", allow_redirects=True))
+        self.assertTrue(fake.sent())
 
 
 if __name__ == "__main__":

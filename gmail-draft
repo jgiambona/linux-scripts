@@ -73,14 +73,6 @@ SAFE_SECRET = re.compile(r"^[A-Za-z0-9._/~+=-]+$")
 # HTML, so keep it to characters that need no URL encoding there.
 SAFE_CID = re.compile(r"^[A-Za-z0-9._-]+$")
 CID_REF = re.compile(r"(?i)(?<![\w-])cid:([A-Za-z0-9._@-]+)")
-# Image types mail clients display inline, by their first bytes. Gmail and
-# Outlook do not render SVG, so it is not here.
-INLINE_IMAGE_TYPES = {
-    "image/png": (b"\x89PNG\r\n\x1a\n",),
-    "image/jpeg": (b"\xff\xd8\xff",),
-    "image/gif": (b"GIF87a", b"GIF89a"),
-    "image/webp": (b"RIFF",),
-}
 
 
 def die(msg):
@@ -352,12 +344,28 @@ def default_signature(token):
     return ""
 
 
-def read_file(path, what):
+def read_file(path, what, text=False):
+    """The file's bytes, or its UTF-8 text; dies with a plain message if unreadable."""
     try:
-        with open(path, "rb") as f:
+        with open(path, encoding="utf-8") if text else open(path, "rb") as f:
             return f.read()
-    except OSError as e:
+    except (OSError, UnicodeDecodeError) as e:
         die(f"cannot read {what} {path}: {e}")
+
+
+def inline_image_type(data):
+    """The MIME type of an image mail clients show inline, judged by its first
+    bytes (file extensions and the Windows registry's MIME map are unreliable),
+    or None. Gmail and Outlook do not render SVG, so it is not recognised."""
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if data.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if data.startswith((b"GIF87a", b"GIF89a")):
+        return "image/gif"
+    if data.startswith(b"RIFF") and data[8:12] == b"WEBP":
+        return "image/webp"
+    return None
 
 
 def visible_html(html):
@@ -382,7 +390,8 @@ def visible_html(html):
 def cid_refs(html):
     """Names the HTML shows by cid:, after decoding character references
     (&quot;, &#46;) so encoded markup reads as a client would read it."""
-    return set(CID_REF.findall(htmllib.unescape(visible_html(html))))
+    # rstrip: a reference ending a sentence ("see cid:chart.png.") is not part of the name.
+    return {ref.rstrip(".") for ref in CID_REF.findall(htmllib.unescape(visible_html(html)))}
 
 
 def inline_images(paths, html):
@@ -401,15 +410,13 @@ def inline_images(paths, html):
             die(f"inline image name {name!r} may contain only letters, digits, '.', '_' and '-'; rename the file")
         if name in images:
             die(f"two --inline files are named {name}; rename one")
-        ctype, _ = mimetypes.guess_type(path)
-        if ctype not in INLINE_IMAGE_TYPES:
-            die(f"--inline {path} must be a PNG, JPEG, GIF or WebP image (mail clients do not show "
-                f"{ctype or 'this type'} inline); convert it, or use --attach")
         if name not in referenced:
             die(f'{name} is not shown in the HTML; add <img src="cid:{name}"> or use --attach instead')
         data = read_file(path, "inline image")
-        if not data.startswith(INLINE_IMAGE_TYPES[ctype]):
-            die(f"--inline {path} is empty or is not really a {ctype.split('/')[1].upper()} file")
+        ctype = inline_image_type(data)
+        if ctype is None:
+            die(f"--inline {path} is not a PNG, JPEG, GIF or WebP image (mail clients do not show SVG "
+                "or other types inline, and an empty file shows nothing); convert it, or use --attach")
         images[name] = (*ctype.split("/", 1), data)
     # Not refused: HTML quoting an earlier email can carry its cid: logos.
     for name in sorted(referenced - set(images)):
@@ -419,7 +426,7 @@ def inline_images(paths, html):
 
 
 def build_message(args, token, defaults=None):
-    body = open(args.body_file, encoding="utf-8").read() if args.body_file else sys.stdin.read()
+    body = read_file(args.body_file, "body file", text=True) if args.body_file else sys.stdin.read()
     if getattr(args, "reply_to", None):
         defaults = reply_defaults(args, token)
     defaults = defaults or {}
@@ -441,7 +448,7 @@ def build_message(args, token, defaults=None):
         msg["Bcc"] = ", ".join(args.bcc)
     msg["Subject"] = subject
 
-    html_body = open(args.html_file, encoding="utf-8").read() if args.html_file else None
+    html_body = read_file(args.html_file, "HTML file", text=True) if args.html_file else None
     images = inline_images(args.inline or [], html_body)
     signature = "" if args.no_signature or token is None else default_signature(token)
     if signature:

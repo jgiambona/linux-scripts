@@ -119,7 +119,8 @@ Credentials, and remove the app at myaccount.google.com/permissions.
 HTML body rather than as an attachment: the HTML refers to it as
 `<img src="cid:FILENAME">`, using the file's name exactly. Gmail drops images
 embedded as `data:` URIs, so this is the way to put a chart in a message.
-Images must be PNG, JPEG, GIF or WebP (mail clients do not show SVG inline).
+Images must be PNG, JPEG, GIF or WebP, judged by the file's contents, not its
+extension (mail clients do not show SVG inline).
 The script refuses an image the HTML never shows, an empty or mislabelled
 image, and a file name needing URL encoding (letters, digits, `.`, `_` and `-`
 only). It warns, without refusing, about a `cid:` with no image behind it,
