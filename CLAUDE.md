@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## What this repo is
 
-A collection of standalone Linux and AWS administration scripts. There is no build system, test suite, or package manager — each script is independently executable and self-contained.
+A collection of standalone Linux and AWS administration scripts. There is no build system or package manager — each script is independently executable and self-contained. A few scripts have tests under `tests/` (`test-gmail-draft.py`, `test-claude-resume-wrapper.sh`); run the matching one after changing a script.
 
 ## Dependencies
 
@@ -24,7 +24,7 @@ A collection of standalone Linux and AWS administration scripts. There is no bui
 | `route53-export-bind.sh` | Another older Route 53 export — hardcodes `--profile ndc`, supports `--id`/`--domain`, raw jq output | AWS (legacy) |
 | `s3_delete_all_buckets.sh` | Deletes all S3 buckets under a profile, including versioned objects and delete markers. Retries on throttling. | AWS |
 | `wb_admin_export.py` | Patched MySQL Workbench export module for older MySQL compatibility. Drop-in replacement for `/usr/lib64/mysql-workbench/modules/wb_admin_export.py`. | MySQL Workbench |
-| `gmail-draft` | Gmail drafts/sends via the standard API with clean links, signature, attachments, reply-all; drafts-only `update`/`delete`/`send-draft`; `fetch` downloads attachments. Python stdlib; credentials in the macOS Keychain or Windows Credential Manager (Windows path checked by `.github/workflows/gmail-draft-windows.yml`). Symlinked into `~/.local/bin`, so edits here are live. | macOS, Windows |
+| `gmail-draft` | Gmail drafts/sends via the standard API with clean links, signature, attachments, inline images (`--inline`, shown via `cid:`), reply-all; drafts-only `update`/`delete`/`send-draft`; `fetch` downloads attachments. Python stdlib; credentials in the macOS Keychain or Windows Credential Manager (Windows path checked by `.github/workflows/gmail-draft-windows.yml`). Offline tests: `python3 tests/test-gmail-draft.py` (also run by that workflow). Symlinked into `~/.local/bin`, so edits here are live. | macOS, Windows |
 
 ## Hardcoded values to be aware of
 
