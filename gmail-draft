@@ -72,7 +72,15 @@ SAFE_SECRET = re.compile(r"^[A-Za-z0-9._/~+=-]+$")
 # An inline image's file name is its Content-ID, written as cid:NAME in the
 # HTML, so keep it to characters that need no URL encoding there.
 SAFE_CID = re.compile(r"^[A-Za-z0-9._-]+$")
-CID_REF = re.compile(r"""(?i)(?<![\w-])cid:([^"'\s)>]+)""")
+CID_REF = re.compile(r"(?i)(?<![\w-])cid:([A-Za-z0-9._@-]+)")
+# Image types mail clients display inline, by their first bytes. Gmail and
+# Outlook do not render SVG, so it is not here.
+INLINE_IMAGE_TYPES = {
+    "image/png": (b"\x89PNG\r\n\x1a\n",),
+    "image/jpeg": (b"\xff\xd8\xff",),
+    "image/gif": (b"GIF87a", b"GIF89a"),
+    "image/webp": (b"RIFF",),
+}
 
 
 def die(msg):
@@ -344,20 +352,48 @@ def default_signature(token):
     return ""
 
 
+def read_file(path, what):
+    try:
+        with open(path, "rb") as f:
+            return f.read()
+    except OSError as e:
+        die(f"cannot read {what} {path}: {e}")
+
+
+def visible_html(html):
+    """The HTML without plain comments, which are never displayed. Outlook's
+    conditional comments (<!--[if mso]>) are kept, since Outlook shows them.
+    A linear scan: a regex rescans to the end for every unclosed <!--."""
+    out, pos = [], 0
+    while (start := html.find("<!--", pos)) != -1:
+        end = html.find("-->", start + 2)  # "<!-->" is an empty comment too
+        if html.startswith("[if", start + 4):
+            out.append(html[pos:start + 4])
+            pos = start + 4
+            continue
+        out.append(html[pos:start])
+        if end == -1:
+            return "".join(out)  # an unclosed comment hides the rest, as in a browser
+        pos = end + 3
+    out.append(html[pos:])
+    return "".join(out)
+
+
 def cid_refs(html):
-    """File names the HTML shows by cid:, ignoring comments (never displayed)
-    and decoding character references such as &#46;."""
-    visible = re.sub(r"(?s)<!--.*?-->", "", html)
-    return {htmllib.unescape(ref) for ref in CID_REF.findall(visible)}
+    """Names the HTML shows by cid:, after decoding character references
+    (&quot;, &#46;) so encoded markup reads as a client would read it."""
+    return set(CID_REF.findall(htmllib.unescape(visible_html(html))))
 
 
 def inline_images(paths, html):
-    """Read the --inline images and check them against the HTML before anything
-    is sent: an image the HTML never shows would arrive as a stray attachment,
-    and a cid: the HTML shows with no image behind it arrives as a broken one."""
-    referenced = cid_refs(html) if html is not None else set()
-    if paths and html is None:
+    """Read the --inline images and check them before anything is sent: an image
+    the HTML never shows would arrive as a stray attachment, and one clients
+    cannot display would arrive broken."""
+    if not paths:
+        return {}
+    if html is None:
         die('--inline needs --html-file: the HTML shows each image with <img src="cid:NAME">')
+    referenced = cid_refs(html)
     images = {}
     for path in paths:
         name = os.path.basename(path)
@@ -365,19 +401,20 @@ def inline_images(paths, html):
             die(f"inline image name {name!r} may contain only letters, digits, '.', '_' and '-'; rename the file")
         if name in images:
             die(f"two --inline files are named {name}; rename one")
-        ctype, encoding = mimetypes.guess_type(path)
-        if not ctype or not ctype.startswith("image/") or encoding is not None:
-            die(f"--inline {path} is not an image; use --attach for other files")
+        ctype, _ = mimetypes.guess_type(path)
+        if ctype not in INLINE_IMAGE_TYPES:
+            die(f"--inline {path} must be a PNG, JPEG, GIF or WebP image (mail clients do not show "
+                f"{ctype or 'this type'} inline); convert it, or use --attach")
         if name not in referenced:
             die(f'{name} is not shown in the HTML; add <img src="cid:{name}"> or use --attach instead')
-        try:
-            with open(path, "rb") as f:
-                images[name] = (ctype, f.read())
-        except OSError as e:
-            die(f"cannot read inline image {path}: {e}")
-    missing = sorted(referenced - set(images))
-    if missing:
-        die(f"the HTML shows cid:{missing[0]} but no --inline file is named {missing[0]}")
+        data = read_file(path, "inline image")
+        if not data.startswith(INLINE_IMAGE_TYPES[ctype]):
+            die(f"--inline {path} is empty or is not really a {ctype.split('/')[1].upper()} file")
+        images[name] = (*ctype.split("/", 1), data)
+    # Not refused: HTML quoting an earlier email can carry its cid: logos.
+    for name in sorted(referenced - set(images)):
+        print(f"gmail-draft: warning: the HTML shows cid:{name} but no --inline file is named {name}; "
+              "that image will not display", file=sys.stderr)
     return images
 
 
@@ -405,7 +442,7 @@ def build_message(args, token, defaults=None):
     msg["Subject"] = subject
 
     html_body = open(args.html_file, encoding="utf-8").read() if args.html_file else None
-    images = inline_images(getattr(args, "inline", None) or [], html_body)
+    images = inline_images(args.inline or [], html_body)
     signature = "" if args.no_signature or token is None else default_signature(token)
     if signature:
         # Gmail only adds the signature in its own compose window, so add it here.
@@ -423,8 +460,7 @@ def build_message(args, token, defaults=None):
         # Makes the HTML part multipart/related, so clients show each image in
         # place instead of listing it as an attachment.
         html_part = msg.get_body(preferencelist=("html",))
-        for name, (ctype, data) in images.items():
-            maintype, subtype = ctype.split("/", 1)
+        for name, (maintype, subtype, data) in images.items():
             html_part.add_related(data, maintype=maintype, subtype=subtype, cid=f"<{name}>",
                                   filename=name, disposition="inline")
 
@@ -433,11 +469,7 @@ def build_message(args, token, defaults=None):
         if ctype is None or encoding is not None:
             ctype = "application/octet-stream"
         maintype, subtype = ctype.split("/", 1)
-        try:
-            with open(path, "rb") as f:
-                data = f.read()
-        except OSError as e:
-            die(f"cannot read attachment {path}: {e}")
+        data = read_file(path, "attachment")
         msg.add_attachment(data, maintype=maintype, subtype=subtype, filename=os.path.basename(path))
     return msg, defaults.get("thread_id")
 
@@ -455,10 +487,14 @@ def text_parts(raw):
                      if p.get_content_maintype() == "text" and not p.is_attachment())
 
 
-def content_ids(raw):
-    """Content-IDs of every part, without the angle brackets."""
+def inline_ids(raw):
+    """Content-IDs (without angle brackets) of the parts shown inline: inside a
+    multipart/related and not marked as an attachment."""
     parsed = BytesParser(policy=policy.default).parsebytes(raw)
-    return {p["Content-ID"].strip().strip("<>") for p in parsed.walk() if p["Content-ID"]}
+    return {child["Content-ID"].strip().strip("<>")
+            for part in parsed.walk() if part.get_content_type() == "multipart/related"
+            for child in part.iter_parts()
+            if child["Content-ID"] and child.get_content_disposition() != "attachment"}
 
 
 def stored_raw(token, draft_id):
@@ -466,16 +502,13 @@ def stored_raw(token, draft_id):
     return base64.urlsafe_b64decode(stored["message"]["raw"])
 
 
-def stored_text(token, draft_id):
-    return text_parts(stored_raw(token, draft_id))
-
-
 def verify_stored(token, draft_id, raw_bytes):
-    """Prove the stored copy kept its links and inline images, rather than trusting the write path."""
+    """Prove the stored copy kept its links and still shows each inline image
+    inline, rather than trusting the write path."""
     stored = stored_raw(token, draft_id)
     if REDIRECT_MARKER in text_parts(stored) and REDIRECT_MARKER not in text_parts(raw_bytes):
         die(f"draft {draft_id} was stored with google.com/url redirects; not sent, left as a draft")
-    lost = sorted(content_ids(raw_bytes) - content_ids(stored))
+    lost = sorted(inline_ids(raw_bytes) - inline_ids(stored))
     if lost:
         die(f"draft {draft_id} was stored without inline image(s) {', '.join(lost)}; not sent, left as a draft")
 
@@ -551,7 +584,7 @@ def cmd_send_draft(args):
     --allow-redirects says the redirect is meant to be there."""
     token = access_token()
     draft = resolve_draft(token, args.draft)
-    if REDIRECT_MARKER in stored_text(token, draft["id"]) and not args.allow_redirects:
+    if REDIRECT_MARKER in text_parts(stored_raw(token, draft["id"])) and not args.allow_redirects:
         die(f"draft {draft['id']} contains google.com/url redirects (the connector rewrites links); "
             "not sent. Fix the links in Gmail, or pass --allow-redirects to send it anyway")
     headers = header_map(draft["message"])
@@ -670,7 +703,7 @@ def main():
         add_compose_args(p)
         p.set_defaults(func=lambda args, send=send: cmd_create(args, send))
 
-    update = sub.add_parser("update", help="replace a draft's body/attachments; keeps its recipients and thread")
+    update = sub.add_parser("update", help="replace a draft's body, attachments and inline images; keeps its recipients and thread")
     add_compose_args(update, draft_ref=True)
     update.set_defaults(func=cmd_update, reply_to=None, reply_all=False, dry_run=False)
 

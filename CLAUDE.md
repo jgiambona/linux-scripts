@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## What this repo is
 
-A collection of standalone Linux and AWS administration scripts. There is no build system, test suite, or package manager — each script is independently executable and self-contained.
+A collection of standalone Linux and AWS administration scripts. There is no build system or package manager — each script is independently executable and self-contained. A few scripts have tests under `tests/` (`test-gmail-draft.py`, `test-claude-resume-wrapper.sh`); run the matching one after changing a script.
 
 ## Dependencies
 
