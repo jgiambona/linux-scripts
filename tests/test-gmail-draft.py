@@ -368,13 +368,13 @@ class Summaries(unittest.TestCase):
 
 class Reading(unittest.TestCase):
     def test_gmail_quote_wrapped_onto_two_lines_is_trimmed(self):
-        text = "Thanks, done.\n\nOn Mon, 21 Dec 2026 at 10:00, Jason <\nme@example.com> wrote:\n> old\n> older"
+        text = "Thanks, done.\n\nOn Mon, 21 Dec 2026 at 10:00, Alex <\nme@example.com> wrote:\n> old\n> older"
         self.assertEqual(gd.strip_quotes(text), "Thanks, done.\n[quoted history trimmed]")
 
     def test_outlook_history_is_trimmed(self):
-        for text in ("Yes.\n________________________________\nFrom: Jason\nSent: today",
-                     "Yes.\n-----Original Message-----\nFrom: Jason",
-                     "Yes.\nFrom: Jason <me@example.com>\nSent: Monday"):
+        for text in ("Yes.\n________________________________\nFrom: Alex\nSent: today",
+                     "Yes.\n-----Original Message-----\nFrom: Alex",
+                     "Yes.\nFrom: Alex <me@example.com>\nSent: Monday"):
             self.assertEqual(gd.strip_quotes(text), "Yes.\n[quoted history trimmed]")
 
     def test_a_forward_and_a_plain_reply_are_kept(self):
