@@ -81,7 +81,23 @@ gmail-draft delete DRAFT_ID
 gmail-draft send --to a@example.com --subject "Hi" --body-file body.txt
 gmail-draft send-draft DRAFT_ID                          # send a saved draft as-is
 gmail-draft fetch MESSAGE_ID --thread --out ~/Desktop/inbox-files
+
+# Inbox triage: one line per thread, a thread as plain text, archiving.
+gmail-draft inbox --days 14                  # threads with mail in the last 14 days
+gmail-draft inbox --days 14 --apply-rules    # also archive threads an archive rule matches
+gmail-draft inbox --query older_than:14d --matched-only --limit 2000   # bulk cleanup preview
+gmail-draft read THREAD_ID                   # quoted history in replies trimmed; --quotes keeps it
+gmail-draft archive THREAD_ID [...]          # removes the Inbox label; --undo puts it back
 ```
+
+`inbox` flags each thread: `U` unread, `M` you wrote in it, `L` the last
+message is yours, `D` it has a draft, `S` starred. Archive rules live in
+`~/.config/gmail-draft/archive-rules.jsonl`, one JSON object per line, for
+example `{"from": "noreply@github\\.com", "note": "GitHub notifications"}`.
+`from` and `subject` are case-insensitive regular expressions matched against
+the latest message; when both are given, both must match. A rule never matches
+a thread you wrote in, have a draft in, or starred. `archive` needs the
+`gmail.modify` permission: run `gmail-draft auth` once after updating.
 
 #### Windows
 
