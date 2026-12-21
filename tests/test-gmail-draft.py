@@ -294,5 +294,177 @@ class SendFlows(MessageTest):
         self.assertTrue(fake.sent())
 
 
+def b64(text, charset="utf-8"):
+    return base64.urlsafe_b64encode(text.encode(charset)).decode()
+
+
+def message(mid, sender, subject="Hello", labels=(), snippet="hi", when=1766300000000, payload=None):
+    headers = [{"name": "From", "value": sender}, {"name": "Subject", "value": subject}]
+    payload = payload or {"mimeType": "text/plain", "headers": headers, "body": {"data": b64("Body")}}
+    payload.setdefault("headers", headers)
+    return {"id": mid, "labelIds": list(labels), "snippet": snippet, "internalDate": str(when), "payload": payload}
+
+
+ME = {"me@example.com"}
+
+
+class Rules(unittest.TestCase):
+    def rules(self, text):
+        with tempfile.NamedTemporaryFile("w", suffix=".jsonl", delete=False) as f:
+            f.write(text)
+        self.addCleanup(os.unlink, f.name)
+        return gd.load_rules(f.name)
+
+    def refuses(self, text):
+        with mock.patch.object(gd, "die", side_effect=SystemExit) as die, self.assertRaises(SystemExit):
+            self.rules(text)
+        return die.call_args[0][0]
+
+    def summary(self, *messages):
+        return gd.thread_summary({"id": "t1", "messages": list(messages)}, ME)
+
+    def test_a_missing_file_has_no_rules(self):
+        self.assertEqual(gd.load_rules("/nonexistent/archive-rules.jsonl"), [])
+
+    def test_comments_and_blank_lines_are_skipped(self):
+        rules = self.rules('# notifications\n\n{"from": "noreply@github\\\\.com", "note": "GitHub"}\n')
+        self.assertEqual([(r["line"], r["note"]) for r in rules], [(3, "GitHub")])
+
+    def test_refuses_bad_rules(self):
+        self.assertIn("not a JSON object", self.refuses("from: x\n"))
+        self.assertIn("needs 'from' and/or 'subject'", self.refuses('{"note": "nothing"}\n'))
+        self.assertIn("bad subject pattern", self.refuses('{"subject": "("}\n'))
+
+    def test_every_pattern_must_match(self):
+        rules = self.rules('{"from": "@aws\\\\.example", "subject": "^Billing"}\n')
+        hit = self.summary(message("m1", "AWS <no-reply@aws.example>", "billing alert"))
+        miss = self.summary(message("m1", "AWS <no-reply@aws.example>", "Your account"))
+        self.assertIsNotNone(gd.matching_rule(rules, hit))
+        self.assertIsNone(gd.matching_rule(rules, miss))
+
+    def test_a_thread_you_are_in_is_never_matched(self):
+        rules = self.rules('{"from": "vendor"}\n')
+        replied = self.summary(message("m1", "me@example.com"), message("m2", "vendor@x.example"))
+        drafted = self.summary(message("m1", "vendor@x.example"), message("m2", "me@example.com", labels=["DRAFT"]))
+        starred = self.summary(message("m1", "vendor@x.example", labels=["STARRED"]))
+        for s in (replied, drafted, starred):
+            self.assertIsNone(gd.matching_rule(rules, s))
+
+
+class Summaries(unittest.TestCase):
+    def test_a_draft_is_flagged_but_not_counted_as_the_last_message(self):
+        s = gd.thread_summary({"id": "t1", "messages": [
+            message("m1", "Vendor <v@x.example>", "Quote", labels=["UNREAD", "INBOX"]),
+            message("m2", "me@example.com", "Re: Quote", labels=["DRAFT"]),
+        ]}, ME)
+        self.assertEqual((s["count"], s["from"], s["subject"]), (1, "Vendor <v@x.example>", "Quote"))
+        self.assertEqual(gd.flags(s), "UD")
+
+    def test_last_message_yours(self):
+        s = gd.thread_summary({"id": "t1", "messages": [
+            message("m1", "v@x.example"), message("m2", "Me <ME@example.com>")]}, ME)
+        self.assertEqual(gd.flags(s), "ML")
+
+
+class Reading(unittest.TestCase):
+    def test_gmail_quote_wrapped_onto_two_lines_is_trimmed(self):
+        text = "Thanks, done.\n\nOn Mon, 21 Dec 2026 at 10:00, Alex <\nme@example.com> wrote:\n> old\n> older"
+        self.assertEqual(gd.strip_quotes(text), "Thanks, done.\n[quoted history trimmed]")
+
+    def test_outlook_history_is_trimmed(self):
+        for text in ("Yes.\n________________________________\nFrom: Alex\nSent: today",
+                     "Yes.\n-----Original Message-----\nFrom: Alex",
+                     "Yes.\nFrom: Alex <me@example.com>\nSent: Monday"):
+            self.assertEqual(gd.strip_quotes(text), "Yes.\n[quoted history trimmed]")
+
+    def test_a_forward_and_a_plain_reply_are_kept(self):
+        forward = "FYI\n---------- Forwarded message ---------\nFrom: Vendor\nDate: today\nBody"
+        self.assertEqual(gd.strip_quotes(forward), forward)
+        self.assertEqual(gd.strip_quotes("Just text"), "Just text")
+
+    def test_plain_text_is_preferred_and_html_is_the_fallback(self):
+        both = {"mimeType": "multipart/alternative", "parts": [
+            {"mimeType": "text/html", "body": {"data": b64("<p>html</p>")}},
+            {"mimeType": "text/plain", "body": {"data": b64("plain\r\nline")}}]}
+        html_only = {"mimeType": "text/html", "body": {"data": b64("<div>a&amp;b<br>c</div>")}}
+        self.assertEqual(gd.body_text(both), "plain\nline")
+        self.assertEqual(gd.body_text(html_only), "a&b\nc")
+
+    def test_the_part_charset_is_honoured(self):
+        part = {"mimeType": "text/plain", "body": {"data": b64("caf\u00e9", "latin-1")},
+                "headers": [{"name": "Content-Type", "value": 'text/plain; charset="ISO-8859-1"'}]}
+        self.assertEqual(gd.body_text(part), "caf\u00e9")
+
+
+class InboxGmail:
+    """Stands in for the Gmail API for inbox and archive: two Inbox threads."""
+
+    def __init__(self):
+        self.modified = []
+        self.threads = {
+            "t1": {"id": "t1", "messages": [message("m1", "GitHub <noreply@github.example>", "[repo] CI passed")]},
+            "t2": {"id": "t2", "messages": [message("m2", "Vendor <v@x.example>", "Invoice", labels=["UNREAD"])]},
+        }
+
+    def __call__(self, method, path, token, body=None):
+        if path == "/profile":
+            return {"emailAddress": "me@example.com"}
+        if path == "/settings/sendAs":
+            return {"sendAs": []}
+        if path.startswith("/threads?labelIds=INBOX"):
+            return {"threads": [{"id": t} for t in self.threads]}
+        if method == "POST" and path.endswith("/modify"):
+            self.modified.append((path.split("/")[2], body))
+            return {}
+        if method == "GET" and path.startswith("/threads/"):
+            return self.threads[path.split("/")[2].split("?")[0]]
+        raise AssertionError(f"unexpected API call {method} {path}")
+
+
+class Inbox(unittest.TestCase):
+    def setUp(self):
+        self.fake = InboxGmail()
+        for name, value in (("api", self.fake), ("access_token", lambda: "token")):
+            patcher = mock.patch.object(gd, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        with tempfile.NamedTemporaryFile("w", suffix=".jsonl", delete=False) as f:
+            f.write('{"from": "noreply@github\\\\.example", "note": "CI"}\n')
+        self.addCleanup(os.unlink, f.name)
+        self.rules = f.name
+
+    def run_inbox(self, apply_rules, matched_only=False):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            gd.cmd_inbox(argparse.Namespace(rules=self.rules, apply_rules=apply_rules, limit=300,
+                                            days=None, query=None, matched_only=matched_only))
+        return out.getvalue()
+
+    def test_rule_matches_are_listed_apart_and_kept_without_apply(self):
+        out = self.run_inbox(False)
+        listed, matched = out.split("# 1 threads match")
+        self.assertIn("t2\t", listed)
+        self.assertNotIn("t1\t", listed)
+        self.assertIn("t1\trule 1\tnoreply@github.example", matched)
+        self.assertEqual(self.fake.modified, [])
+
+    def test_apply_rules_archives_only_the_matches(self):
+        self.assertIn("1 threads archived by rules", self.run_inbox(True))
+        self.assertEqual(self.fake.modified, [("t1", {"removeLabelIds": ["INBOX"]})])
+
+    def test_matched_only_lists_no_other_thread(self):
+        out = self.run_inbox(False, matched_only=True)
+        self.assertIn("# 1 threads match no rule (not listed)", out)
+        self.assertNotIn("t2\t", out)
+
+    def test_archive_and_undo(self):
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            gd.cmd_archive(argparse.Namespace(thread=["t2"], undo=False))
+            gd.cmd_archive(argparse.Namespace(thread=["t2"], undo=True))
+        self.assertEqual([b for _, b in self.fake.modified],
+                         [{"removeLabelIds": ["INBOX"]}, {"addLabelIds": ["INBOX"]}])
+        self.assertIn("Restored to Inbox t2: Invoice", out.getvalue())
+
+
 if __name__ == "__main__":
     unittest.main()

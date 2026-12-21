@@ -22,6 +22,9 @@ check.
   gmail-draft delete <draft> [...]                                     # drafts only
   gmail-draft send-draft <draft>                                       # send a saved draft as-is
   gmail-draft fetch <message id> --out DIR [--thread] [--include-inline]
+  gmail-draft inbox [--days 14] [--apply-rules] [--matched-only] [--query Q]   # one line per Inbox thread
+  gmail-draft read <thread id> [--quotes]                             # a thread as plain text
+  gmail-draft archive <thread id> [...] [--undo]                      # remove (or restore) INBOX
 
 <draft> is a draft id (r-123...) or the message id at the end of a
 #drafts?compose= URL. Your Gmail signature is appended by default
@@ -35,6 +38,7 @@ Keychain, service "gmail-draft", or on Windows in Credential Manager as
 
 import argparse
 import base64
+import concurrent.futures
 import hashlib
 import html as htmllib
 import http.server
@@ -46,6 +50,7 @@ import secrets
 import subprocess
 import sys
 import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -62,6 +67,7 @@ SCOPES = " ".join([
     "https://www.googleapis.com/auth/gmail.compose",         # drafts: create, update, send, delete
     "https://www.googleapis.com/auth/gmail.readonly",        # reply headers, fetch attachments
     "https://www.googleapis.com/auth/gmail.settings.basic",  # read the send-as signature
+    "https://www.googleapis.com/auth/gmail.modify",          # archive: remove (or restore) the INBOX label
 ])
 AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth"
 TOKEN_URL = "https://oauth2.googleapis.com/token"
@@ -673,6 +679,224 @@ def cmd_fetch(args):
         print("No attachments (inline images skipped; pass --include-inline to keep them).", file=sys.stderr)
 
 
+# --- inbox triage -------------------------------------------------------------
+
+RULES_FILE = os.path.join(os.path.expanduser("~"), ".config", "gmail-draft", "archive-rules.jsonl")
+RULE_FIELDS = ("from", "subject")
+# Where a reply's quoted history starts: Gmail/Apple ("On ... wrote:", which
+# Gmail may wrap onto a second line), Outlook ("-----Original Message-----",
+# or a From:/Sent: block under a rule or on its own). Forwarded messages are
+# kept: there the quoted part is the content.
+QUOTE_START = re.compile(
+    r"(?m)^(On [^\n]{0,300}?(\n[^\n]{0,300}?)?wrote:[ \t]*$"
+    r"|-{2,}[ \t]*Original Message[ \t]*-{2,}"
+    r"|_{10,}[ \t]*\n[ \t]*From:"
+    r"|From:[^\n]*\n(Sent|Date):)"
+)
+FORWARD_START = re.compile(r"(?mi)^(-{2,}[ \t]*Forwarded message|Begin forwarded message)")
+
+
+def address_of(header):
+    addresses = getaddresses([header or ""])
+    return addresses[0][1].lower() if addresses else ""
+
+
+def load_rules(path):
+    """Archive rules, one JSON object per line: {"from": REGEX, "subject": REGEX,
+    "note": TEXT}. A rule needs from and/or subject; every pattern given must
+    match (case-insensitive search). Blank lines and # comments are skipped."""
+    if not os.path.exists(path):
+        return []
+    rules = []
+    with open(path, encoding="utf-8") as f:
+        for n, line in enumerate(f, 1):
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            try:
+                rule = json.loads(line)
+            except ValueError:
+                die(f"{path}:{n}: not a JSON object")
+            if not isinstance(rule, dict):
+                die(f"{path}:{n}: not a JSON object")
+            patterns = {}
+            for field in RULE_FIELDS:
+                if rule.get(field):
+                    try:
+                        patterns[field] = re.compile(rule[field], re.IGNORECASE)
+                    except re.error as e:
+                        die(f"{path}:{n}: bad {field} pattern: {e}")
+            if not patterns:
+                die(f"{path}:{n}: a rule needs 'from' and/or 'subject'")
+            rules.append({"line": n, "note": rule.get("note", ""), "patterns": patterns})
+    return rules
+
+
+def matching_rule(rules, summary):
+    """The first rule matching the thread's latest message. A thread holding a
+    message or draft of yours, or a star, is never matched: you are in it."""
+    if summary["i_wrote"] or summary["draft"] or summary["starred"]:
+        return None
+    fields = {"from": summary["from"], "subject": summary["subject"]}
+    for rule in rules:
+        if all(p.search(fields[f]) for f, p in rule["patterns"].items()):
+            return rule
+    return None
+
+
+def thread_summary(thread, mine):
+    everything = thread.get("messages", [])
+    messages = [m for m in everything if "DRAFT" not in m.get("labelIds", [])] or everything
+    last = messages[-1]
+    senders = [address_of(header_map(m).get("from")) for m in messages]
+    snippet = re.sub(r"\s+", " ", htmllib.unescape(last.get("snippet", ""))).strip()
+    return {
+        "id": thread["id"],
+        "count": len(messages),
+        "date": time.strftime("%Y-%m-%d %H:%M", time.localtime(int(last.get("internalDate", 0)) / 1000)),
+        "from": header_map(last).get("from", ""),
+        "subject": header_map(messages[0]).get("subject", "") or "(no subject)",
+        "snippet": snippet[:100],
+        "unread": any("UNREAD" in m.get("labelIds", []) for m in messages),
+        "i_wrote": any(s in mine for s in senders),
+        "last_mine": senders[-1] in mine,
+        "draft": any("DRAFT" in m.get("labelIds", []) for m in everything),
+        "starred": any("STARRED" in m.get("labelIds", []) for m in everything),
+    }
+
+
+def flags(summary):
+    return "".join(c for c, on in (("U", summary["unread"]), ("M", summary["i_wrote"]),
+                                   ("L", summary["last_mine"]), ("D", summary["draft"]),
+                                   ("S", summary["starred"])) if on) or "-"
+
+
+def inbox_thread_ids(token, limit, query=""):
+    ids, page = [], ""
+    q = f"&q={urllib.parse.quote(query)}" if query else ""
+    while len(ids) < limit:
+        listing = api("GET", f"/threads?labelIds=INBOX&maxResults={min(100, limit - len(ids))}{q}{page}", token)
+        ids += [t["id"] for t in listing.get("threads", [])]
+        if not listing.get("nextPageToken"):
+            break
+        page = f"&pageToken={urllib.parse.quote(listing['nextPageToken'])}"
+    return ids
+
+
+def archive_threads(token, thread_ids, undo=False):
+    change = {"addLabelIds": ["INBOX"]} if undo else {"removeLabelIds": ["INBOX"]}
+    for thread_id in thread_ids:
+        api("POST", f"/threads/{thread_id}/modify", token, change)
+
+
+def cmd_inbox(args):
+    token = access_token()
+    rules = load_rules(args.rules)
+    mine = my_addresses(token)
+    query = " ".join(filter(None, [f"newer_than:{args.days}d" if args.days else "", args.query or ""]))
+    ids = inbox_thread_ids(token, args.limit, query)
+    path = "?format=metadata&metadataHeaders=From&metadataHeaders=Subject"
+    # One request per thread; a few at a time stays well inside Gmail's per-user quota.
+    with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
+        threads = list(pool.map(lambda t: api("GET", f"/threads/{t}{path}", token), ids))
+    summaries = [thread_summary(t, mine) for t in threads]
+    matched = [(s, r) for s in summaries for r in [matching_rule(rules, s)] if r]
+    matched_ids = {s["id"] for s, _ in matched}
+    rest = [s for s in summaries if s["id"] not in matched_ids]
+
+    if args.matched_only:
+        print(f"# {len(rest)} threads match no rule (not listed)")
+        rest = []
+    else:
+        print(f"# {len(rest)} threads (flags: U unread, M you wrote in it, L last message is yours, "
+              "D has a draft, S starred)")
+        print("# thread\tdate\tmsgs\tflags\tfrom\tsubject -- snippet")
+    for s in rest:
+        print(f"{s['id']}\t{s['date']}\t{s['count']}\t{flags(s)}\t{s['from']}\t{s['subject']} -- {s['snippet']}")
+    if matched:
+        if args.apply_rules:
+            archive_threads(token, [s["id"] for s, _ in matched])
+        verb = "archived" if args.apply_rules else "match (not archived; pass --apply-rules)"
+        print(f"# {len(matched)} threads {verb} by rules in {args.rules}")
+        for s, rule in matched:
+            print(f"{s['id']}\trule {rule['line']}\t{address_of(s['from'])}\t{s['subject']}")
+
+
+def body_text(part):
+    """The readable text of a message: its text/plain part, else its HTML as text."""
+    found = {}
+
+    def walk(p):
+        mime = p.get("mimeType", "")
+        data = p.get("body", {}).get("data")
+        if data and not p.get("filename") and mime in ("text/plain", "text/html") and mime not in found:
+            charset = re.search(r'charset="?([\w.-]+)', header_map(p).get("content-type", ""), re.I)
+            raw = base64.urlsafe_b64decode(data)
+            try:
+                found[mime] = raw.decode(charset.group(1) if charset else "utf-8", errors="replace")
+            except LookupError:
+                found[mime] = raw.decode("utf-8", errors="replace")
+        for child in p.get("parts", []) or []:
+            walk(child)
+
+    walk(part)
+    if "text/plain" in found:
+        return found["text/plain"].replace("\r\n", "\n").strip()
+    return html_to_text(found.get("text/html", ""))
+
+
+def strip_quotes(text):
+    match = QUOTE_START.search(text)
+    forward = FORWARD_START.search(text)
+    if forward and (not match or forward.start() < match.start()):
+        return text  # a forward's headers look like quoted history, but they are the content
+    kept = text[:match.start()] if match else text
+    lines = [line for line in kept.splitlines() if not line.lstrip().startswith(">")]
+    trimmed = "\n".join(lines).rstrip()
+    return trimmed + ("\n[quoted history trimmed]" if trimmed != text.rstrip() else "")
+
+
+def size_label(n):
+    return f"{n / 1048576:.1f} MB" if n >= 1048576 else f"{max(1, round(n / 1024))} KB"
+
+
+def cmd_read(args):
+    token = access_token()
+    thread = api("GET", f"/threads/{args.thread}?format=full", token)
+    messages = thread.get("messages", [])
+    subject = header_map(messages[0]).get("subject", "(no subject)") if messages else "(empty)"
+    print(f"# thread {thread['id']}: {subject} ({len(messages)} messages)")
+    for n, message in enumerate(messages, 1):
+        h = header_map(message)
+        when = time.strftime("%Y-%m-%d %H:%M", time.localtime(int(message.get("internalDate", 0)) / 1000))
+        draft = " [DRAFT]" if "DRAFT" in message.get("labelIds", []) else ""
+        print(f"\n=== [{n}/{len(messages)}]{draft} {when}  message {message['id']}")
+        for name in ("from", "to", "cc"):
+            if h.get(name):
+                print(f"{name.capitalize()}: {h[name]}")
+        text = body_text(message["payload"])
+        # The first message keeps its quotes: they may hold mail from outside this thread.
+        print("\n" + (text if args.quotes or n == 1 else strip_quotes(text)))
+        files, inline = [], []
+        for part in attachment_parts(message["payload"]):
+            disposition = header_map(part).get("content-disposition", "").lower()
+            entry = f"{part['filename']} ({part.get('mimeType', '?')}, {size_label(part['body'].get('size', 0))})"
+            (inline if disposition.startswith("inline") else files).append(entry)
+        if files:
+            print(f"[attachments: {'; '.join(files)}]")
+        if inline:
+            print(f"[inline images: {'; '.join(inline)}]")
+
+
+def cmd_archive(args):
+    token = access_token()
+    archive_threads(token, args.thread, undo=args.undo)
+    for thread_id in args.thread:
+        subject = header_map(api("GET", f"/threads/{thread_id}?format=metadata&metadataHeaders=Subject",
+                                 token)["messages"][0]).get("subject", "")
+        print(f"{'Restored to Inbox' if args.undo else 'Archived'} {thread_id}: {subject}")
+
+
 # --- CLI ----------------------------------------------------------------------
 
 def add_compose_args(p, draft_ref=False):
@@ -740,6 +964,25 @@ def main():
     fetch.add_argument("--thread", action="store_true", help="fetch from every message in the thread")
     fetch.add_argument("--include-inline", action="store_true", help="also save inline images (signatures, logos)")
     fetch.set_defaults(func=cmd_fetch)
+
+    inbox = sub.add_parser("inbox", help="one line per Inbox thread; threads matching an archive rule listed apart")
+    inbox.add_argument("--rules", default=RULES_FILE, help=f"archive rules file (default {RULES_FILE})")
+    inbox.add_argument("--apply-rules", action="store_true", help="archive the threads a rule matches")
+    inbox.add_argument("--days", type=int, help="only threads with a message in the last N days")
+    inbox.add_argument("--query", help="extra Gmail search, e.g. 'older_than:14d'")
+    inbox.add_argument("--matched-only", action="store_true", help="list only the threads a rule matches (bulk cleanup)")
+    inbox.add_argument("--limit", type=int, default=300, help="most threads to list (default 300)")
+    inbox.set_defaults(func=cmd_inbox)
+
+    read = sub.add_parser("read", help="print a thread as plain text: headers, body, attachment names")
+    read.add_argument("thread", help="Gmail thread id")
+    read.add_argument("--quotes", action="store_true", help="keep quoted history in replies (trimmed by default)")
+    read.set_defaults(func=cmd_read)
+
+    archive = sub.add_parser("archive", help="remove threads from the Inbox (never deletes)")
+    archive.add_argument("thread", nargs="+", help="Gmail thread id")
+    archive.add_argument("--undo", action="store_true", help="put the threads back in the Inbox")
+    archive.set_defaults(func=cmd_archive)
 
     args = parser.parse_args()
     args.func(args)
