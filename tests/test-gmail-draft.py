@@ -232,6 +232,26 @@ class FakeGmail:
         return ("POST", "/drafts/send") in self.calls
 
 
+class Recipients(MessageTest):
+    def without_to(self):
+        args = self.args()
+        args.to = None
+        return args
+
+    def test_a_draft_may_leave_to_empty(self):
+        msg = gd.build_message(self.without_to(), None)[0]
+        self.assertIsNone(msg["To"])
+        self.assertEqual(msg["Subject"], "Test")
+
+    def test_send_refuses_a_message_with_no_to(self):
+        self.assertIn("send needs --to", self.refuses(gd.build_message, self.without_to(), None, send=True))
+
+    def test_subject_is_still_required(self):
+        args = self.args()
+        args.subject = None
+        self.assertIn("--subject is required", self.refuses(gd.build_message, args, None))
+
+
 class SendFlows(MessageTest):
     def gmail(self, stored=None):
         fake = FakeGmail(stored)
