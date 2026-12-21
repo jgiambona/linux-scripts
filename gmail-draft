@@ -11,6 +11,7 @@ check.
 
   gmail-draft auth [--client-json ~/Desktop/client_secret_XXX.json]   # once; re-run to add scopes
   gmail-draft create --to a@b.com --subject "Hi" --body-file body.txt [--html-file body.html]
+  gmail-draft create --cc a@b.com --subject "Hi" --body-file body.txt      # no --to: add it in Gmail
   gmail-draft create --reply-to <message id> [--reply-all] --body-file body.txt
   gmail-draft create --reply-to <id> --body-file body.txt --attach file.docx [--attach more.pdf]
   gmail-draft create ... --html-file body.html --inline chart.png      # body.html has <img src="cid:chart.png">
@@ -425,7 +426,7 @@ def inline_images(paths, html):
     return images
 
 
-def build_message(args, token, defaults=None):
+def build_message(args, token, defaults=None, send=False):
     body = read_file(args.body_file, "body file", text=True) if args.body_file else sys.stdin.read()
     if getattr(args, "reply_to", None):
         defaults = reply_defaults(args, token)
@@ -433,15 +434,19 @@ def build_message(args, token, defaults=None):
 
     to = args.to or defaults.get("to")
     subject = args.subject or defaults.get("subject")
-    if not to or not subject:
-        die("--to and --subject are required unless --reply-to is given")
+    if not subject:
+        die("--subject is required unless --reply-to is given")
+    # A draft may leave To empty, for a recipient filled in by hand in Gmail.
+    if send and not to:
+        die("send needs --to (or --reply-to); a draft can leave To empty, a sent message cannot")
     cc = (defaults.get("cc") or []) + (args.cc or [])
 
     msg = EmailMessage()
     if defaults.get("in_reply_to"):
         msg["In-Reply-To"] = defaults["in_reply_to"]
         msg["References"] = defaults["references"]
-    msg["To"] = ", ".join(to)
+    if to:
+        msg["To"] = ", ".join(to)
     if cc:
         msg["Cc"] = ", ".join(cc)
     if args.bcc:
@@ -530,7 +535,7 @@ def payload_for(msg, thread_id):
 
 def cmd_create(args, send=False):
     token = None if args.dry_run and not args.reply_to else access_token()
-    msg, thread_id = build_message(args, token)
+    msg, thread_id = build_message(args, token, send=send)
     payload, raw_bytes = payload_for(msg, thread_id)
     if args.dry_run:
         sys.stdout.write(raw_bytes.decode())

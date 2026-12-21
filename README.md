@@ -71,6 +71,7 @@ gmail-draft auth --client-json ~/Desktop/client_secret_XXX.json
 gmail-draft auth
 
 gmail-draft create --to a@example.com --subject "Hi" --body-file body.txt
+gmail-draft create --cc a@example.com --subject "Hi" --body-file body.txt   # no --to: add it in Gmail
 gmail-draft create --reply-to MESSAGE_ID --reply-all --body-file body.txt --attach report.docx
 gmail-draft create --to a@example.com --subject "Chart" --body-file body.txt \
   --html-file body.html --inline chart.png               # body.html has <img src="cid:chart.png">
